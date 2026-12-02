@@ -18,9 +18,15 @@ function leerTodos() {
     return {};
   }
 }
+const PAGOS = true;
+
 export function modoDemoEnEstaPagina() {
   const demo = new URLSearchParams(location.search).get('demo');
-  return demo === '1' || (['127.0.0.1', 'localhost'].includes(location.hostname) && demo !== '0');
+
+  if (demo === '0') return false;
+  if (demo === '1') return true;
+
+  return PAGOS;
 }
 export function obtenerPagoDemo(usuarioId, solicitudId) {
   const u = claveUsuario(usuarioId);
