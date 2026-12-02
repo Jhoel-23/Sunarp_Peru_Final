@@ -6,6 +6,8 @@ import {
   detectarMarca, validarFormularioTarjeta, validarCelular, validarCodigoAprobacion
 } from './validaciones.js';
 import { obtenerRegistro, listarPendientesCliente, pagarConTarjeta, pagarConBilletera, consultarEstadoPasarela } from './pasarela.js';
+import { simularTarjetaDemo, simularBilleteraDemo } from './simulador-demo.js';
+import { guardarPagoDemo, obtenerPagoDemo, modoDemoEnEstaPagina } from './estado-demo.js';
 
 const usuario = exigirRol('cliente');
 if (!usuario) throw new Error('Acceso denegado');
@@ -13,6 +15,9 @@ iniciarInterfaz(usuario);
 const formTarjeta = $('form-tarjeta');
 const formBilletera = $('form-billetera');
 const selectRegistro = $('registro');
+// En local se habilita la demostración. En sitios publicados, solo con ?demo=1.
+// Esta modalidad nunca envía POST de pago ni modifica el estado en Neon.
+const modoDemostracion = modoDemoEnEstaPagina();
 let registroActual = null;
 let ocupado = false;
 let pasarelaActiva = false;
@@ -29,7 +34,8 @@ function mostrarError(campo, texto = '') {
 }
 
 function mostrarMetodo() {
-  const hayPendiente = registroActual?.estado_pago === 'pendiente' && pasarelaActiva;
+  const yaPagadaEnDemo = modoDemostracion && registroActual && obtenerPagoDemo(usuario.id, registroActual.id);
+  const hayPendiente = registroActual?.estado_pago === 'pendiente' && !yaPagadaEnDemo && (pasarelaActiva || modoDemostracion);
   const metodo = document.querySelector('input[name="metodo"]:checked').value;
   formTarjeta.hidden = !hayPendiente || metodo !== 'tarjeta';
   formBilletera.hidden = !hayPendiente || metodo !== 'billetera';
@@ -50,6 +56,9 @@ async function seleccionarRegistro() {
   $('resumen-monto').textContent = r ? formatearSoles(r.monto_calculado) : '—';
   $('resumen-paginas').textContent = r ? `${r.paginas} página(s) · Expedición de vigencia de poder` : '';
   mostrarMetodo();
+  if (modoDemostracion && r && obtenerPagoDemo(usuario.id, r.id)) {
+    mostrarMensaje('Esta solicitud ya figura como PAGADA (SIMULACIÓN) en este navegador. Consulta Mis citas para ver el resultado. Neon conserva el estado real.', 'exito');
+  }
 }
 
 async function cargarPendientes() {
@@ -109,17 +118,40 @@ function bloquearPago(bloquear) {
 
 async function procesar(formulario, operacion) {
   if (ocupado) return;
-  if (!pasarelaActiva) return mostrarMensaje('El pago de prueba no está habilitado. No se ha realizado ningún cargo ni registro.', 'error');
+  if (!pasarelaActiva && !modoDemostracion) return mostrarMensaje('El pago de prueba no está habilitado. No se ha realizado ningún cargo ni registro.', 'error');
   if (!registroActual || registroActual.estado_pago !== 'pendiente') {
     return mostrarMensaje('Selecciona una solicitud pendiente.', 'error');
   }
+  if (modoDemostracion && obtenerPagoDemo(usuario.id, registroActual.id)) {
+    return mostrarMensaje('Esta solicitud ya fue pagada en la demostración de este navegador. Revisa Mis citas.', 'info');
+  }
   ocupado = true;
   bloquearPago(true);
-  mostrarMensaje('Validando la operación contra los datos de prueba de Neon…');
+  mostrarMensaje(modoDemostracion
+    ? 'Comprobando datos ficticios en modo demostración, sin registrar pagos…'
+    : 'Validando la operación contra los datos de prueba de Neon…');
   let aprobado = false;
   try {
     const resultado = await operacion();
     if (resultado.aprobado) {
+      if (modoDemostracion) {
+        const guardado = guardarPagoDemo(usuario.id, registroActual.id, resultado.codigo);
+        if (!guardado) {
+          mostrarMensaje('La prueba se aprobó, pero el navegador no permitió guardar el resultado local. Neon no se modificó.', 'error');
+          return;
+        }
+        formulario.reset();
+        $('cvv').value = '';
+        $('codigo').value = '';
+        $('ver-comprobante').hidden = true;
+        mostrarMetodo();
+        mostrarMensaje(`PAGADO (SIMULACIÓN) — ${resultado.codigo}. Sin cobro real ni cambios en Neon.`, 'exito');
+        try {
+          await window.SunarpUI.notificar('Pago simulado aprobado', 'Se mostrará como Pagado (simulación) en Mis citas. El pago real y la firma continúan pendientes.');
+        } catch { /* La notificación no impide continuar */ }
+        location.href = 'consulta.html?demo=1';
+        return;
+      }
       aprobado = true;
       registroActual.estado_pago = 'pagado';
       formulario.reset();
@@ -132,7 +164,7 @@ async function procesar(formulario, operacion) {
       await window.SunarpUI.notificar('Pago aprobado', `Operación ${resultado.codigo}. Se registró el pago simulado. A continuación se abrirá tu comprobante.`);
       location.href = $('ver-comprobante').href;
     } else {
-      mostrarMensaje(`Pago rechazado: ${resultado.motivo}`, 'error');
+      mostrarMensaje(`${modoDemostracion ? 'SIMULACIÓN RECHAZADA' : 'Pago rechazado'}: ${resultado.motivo}${modoDemostracion ? ' No hubo cambios en Neon.' : ''}`, 'error');
       await window.SunarpUI.notificar('Pago rechazado', resultado.motivo, 'error');
     }
   } catch (error) {
@@ -154,11 +186,14 @@ formTarjeta.addEventListener('submit', async (e) => {
     $(Object.keys(validacion.errores)[0]).focus();
     return;
   }
-  await procesar(formTarjeta, () => pagarConTarjeta({
-    registro: registroActual, usuario, numero: datos.numero,
-    mes: validacion.venc.mes, anio: validacion.venc.anio,
-    cvv: datos.cvv, marca: validacion.marca
-  }));
+  await procesar(formTarjeta, () => {
+    const parametros = {
+      registro: registroActual, usuario, numero: datos.numero,
+      mes: validacion.venc.mes, anio: validacion.venc.anio,
+      cvv: datos.cvv, marca: validacion.marca
+    };
+    return modoDemostracion ? simularTarjetaDemo(parametros) : pagarConTarjeta(parametros);
+  });
 });
 
 formBilletera.addEventListener('submit', async (e) => {
@@ -170,10 +205,13 @@ formBilletera.addEventListener('submit', async (e) => {
   mostrarError('celular', celularOk ? '' : 'Ingresa un celular de 9 dígitos que empiece con 9.');
   mostrarError('codigo', codigoOk ? '' : 'Ingresa el código de 6 dígitos.');
   if (!celularOk || !codigoOk) return;
-  await procesar(formBilletera, () => pagarConBilletera({
-    registro: registroActual, usuario, proveedor: datos.proveedor,
-    celular: datos.celular, codigoAprobacion: datos.codigo
-  }));
+  await procesar(formBilletera, () => {
+    const parametros = {
+      registro: registroActual, usuario, proveedor: datos.proveedor,
+      celular: datos.celular, codigoAprobacion: datos.codigo
+    };
+    return modoDemostracion ? simularBilleteraDemo(parametros) : pagarConBilletera(parametros);
+  });
 });
 
 document.querySelectorAll('input[name="metodo"]').forEach((r) => r.addEventListener('change', mostrarMetodo));
@@ -184,12 +222,15 @@ async function iniciarPago(){
   const estado = await consultarEstadoPasarela();
   pasarelaActiva = estado.simuladorActivo===true;
   const aviso = $('estado-pasarela');
-  aviso.textContent = pasarelaActiva
-    ? 'Modo de prueba habilitado: se registrarán operaciones simuladas en la rama de desarrollo de Neon. Nunca uses datos bancarios reales.'
-    : 'Pagos de prueba desactivados. Puedes consultar tus solicitudes, pero no realizar pagos hasta configurar una rama de desarrollo de Neon. No se ha realizado ningún cargo.';
-  aviso.className = `estado-pasarela ${pasarelaActiva?'estado-pasarela--activo':'estado-pasarela--inactivo'}`;
+  aviso.textContent = modoDemostracion
+    ? 'MODO DEMOSTRACIÓN: los pagos aprobados se verán como Pagado (simulación) en Mis citas y se guardarán solo en este navegador. Neon y la firma oficial seguirán pendientes.'
+    : (pasarelaActiva
+      ? 'Modo de prueba habilitado: se registrarán operaciones simuladas en la rama de desarrollo de Neon. Nunca uses datos bancarios reales.'
+      : 'Pagos de prueba desactivados. Puedes consultar tus solicitudes, pero no realizar pagos hasta configurar una rama de desarrollo de Neon. No se ha realizado ningún cargo.');
+  aviso.className = `estado-pasarela ${(pasarelaActiva||modoDemostracion)?'estado-pasarela--activo':'estado-pasarela--inactivo'}`;
   await cargarPendientes();
-  if (!pasarelaActiva) mostrarMensaje('La pasarela no está habilitada; no se ha realizado ningún pago.', 'info');
+  if (!pasarelaActiva && !modoDemostracion) mostrarMensaje('La pasarela no está habilitada; no se ha realizado ningún pago.', 'info');
+  if (modoDemostracion) mostrarMensaje('Selecciona tu solicitud y utiliza solo datos ficticios. Si se aprueba, aparecerá Pagado (simulación) en Mis citas, sin modificar Neon.', 'info');
   mostrarMetodo();
  } catch (e){mostrarMensaje(errorAmigable(e), 'error');}
 }
